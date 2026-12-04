@@ -1,0 +1,201 @@
+name: redcell
+
+x-app-env: &app-env
+  REDCELL_RUN_MODE: ${REDCELL_RUN_MODE:-live}
+  REDCELL_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-redcell}:${POSTGRES_PASSWORD:-redcell}@postgres:5432/${POSTGRES_DB:-redcell}
+  REDCELL_REDIS_URL: redis://redis:6379/0
+  REDCELL_S3_ENDPOINT: http://seaweedfs:8333
+  REDCELL_S3_PRESIGN_ENDPOINT: ${REDCELL_S3_PRESIGN_ENDPOINT:-http://localhost:8333}
+  REDCELL_S3_ACCESS_KEY_FILE: /run/redcell/s3_access_key
+  REDCELL_S3_SECRET_KEY_FILE: /run/redcell/s3_secret_key
+  REDCELL_S3_REGION: ${REDCELL_S3_REGION:-us-east-1}
+  REDCELL_ENV: ${REDCELL_ENV:-production}
+  REDCELL_SECRET_KEY: ${REDCELL_SECRET_KEY:-}
+  REDCELL_SECRET_KEY_FILE: /run/redcell/secret_key
+  REDCELL_JWT_SECRET: ${REDCELL_JWT_SECRET:-}
+  REDCELL_JWT_SECRET_FILE: /run/redcell/jwt_secret
+  REDCELL_ADMIN_USERNAME: ${REDCELL_ADMIN_USERNAME:-admin}
+  REDCELL_ADMIN_PASSWORD: ${REDCELL_ADMIN_PASSWORD:-}
+  REDCELL_ADMIN_PASSWORD_FILE: /run/redcell/admin_password
+  REDCELL_COOKIE_SECURE: ${REDCELL_COOKIE_SECURE:-true}
+  REDCELL_CORS_ORIGINS: ${REDCELL_CORS_ORIGINS:-http://localhost:5183}
+  REDCELL_COMPOSE_DIR: ${REDCELL_COMPOSE_DIR:-}
+  REDCELL_UPDATER_IMAGE: ${REDCELL_UPDATER_IMAGE:-docker:cli}
+  REDCELL_KNOWN_HOSTS: /var/lib/redcell/known_hosts
+  REDCELL_CALLBACK_HOST: ${REDCELL_CALLBACK_HOST:-host.docker.internal}
+  REDCELL_CALLBACK_PORT_MIN: ${REDCELL_CALLBACK_PORT_MIN:-4444}
+  REDCELL_CALLBACK_PORT_MAX: ${REDCELL_CALLBACK_PORT_MAX:-4464}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-redcell}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redcell}
+      POSTGRES_DB: ${POSTGRES_DB:-redcell}
+    volumes:
+      - redcell_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-redcell}']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.97
+    restart: unless-stopped
+    command: server -s3 -s3.config=/run/redcell/s3.json -dir=/data
+    volumes:
+      - redcell_seaweed:/data
+      - redcell_secrets:/run/redcell:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      init-secrets:
+        condition: service_completed_successfully
+
+  init-secrets:
+    image: ghcr.io/martian56/redcell-api:latest
+    entrypoint: ['sh', '-c']
+    command:
+      - |
+        set -e
+        d=/run/redcell
+        mkdir -p "$$d"
+        [ -s "$$d/secret_key" ] || (umask 077; python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())' > "$$d/secret_key")
+        [ -s "$$d/jwt_secret" ] || (umask 077; python -c 'import secrets; print(secrets.token_urlsafe(48))' > "$$d/jwt_secret")
+        [ -s "$$d/s3_access_key" ] || (umask 077; python -c 'import secrets; print("redcell" + secrets.token_hex(8))' > "$$d/s3_access_key")
+        [ -s "$$d/s3_secret_key" ] || (umask 077; python -c 'import secrets; print(secrets.token_urlsafe(32))' > "$$d/s3_secret_key")
+        umask 077
+        python -c 'import json,sys; ak,sk=open(sys.argv[1]).read().strip(),open(sys.argv[2]).read().strip(); print(json.dumps({"identities":[{"name":"redcell","credentials":[{"accessKey":ak,"secretKey":sk}],"actions":["Admin","Read","Write","List","Tagging"]}]}))' "$$d/s3_access_key" "$$d/s3_secret_key" > "$$d/s3.json.tmp" && mv "$$d/s3.json.tmp" "$$d/s3.json"
+        if [ ! -s "$$d/admin_password" ]; then
+          umask 077; python -c 'import secrets; print(secrets.token_urlsafe(18))' > "$$d/admin_password"
+          echo "=================================================================="
+          echo " REDCELL first run: generated an admin password:"
+          echo "     $$(cat "$$d/admin_password")"
+          echo " Stored in the redcell_secrets volume. Log in and change it."
+          echo "=================================================================="
+        fi
+    volumes:
+      - redcell_secrets:/run/redcell
+    restart: 'no'
+
+  migrate:
+    image: ghcr.io/martian56/redcell-api:latest
+    environment: *app-env
+    command: ['sh', '-c', 'rc db upgrade && rc seed']
+    restart: 'no'
+    volumes:
+      - redcell_secrets:/run/redcell:ro
+    depends_on:
+      init-secrets:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+
+  api:
+    image: ghcr.io/martian56/redcell-api:latest
+    restart: unless-stopped
+    environment: *app-env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - redcell_secrets:/run/redcell:ro
+      - redcell_data:/var/lib/redcell
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    healthcheck:
+      test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=4).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    image: ghcr.io/martian56/redcell-worker:latest
+    restart: unless-stopped
+    environment: *app-env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - redcell_secrets:/run/redcell:ro
+      - redcell_data:/var/lib/redcell
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    healthcheck:
+      test: ['CMD', 'python', '-c', 'import worker.settings']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    image: ghcr.io/martian56/redcell-web:latest
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:80/']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      api:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./docker/caddy/${CADDYFILE:-Caddyfile}:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+volumes:
+  redcell_pg: {}
+  redcell_data: {}
+  redcell_seaweed: {}
+  redcell_secrets: {}
+  caddy_data: {}
+  caddy_config: {}

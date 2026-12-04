@@ -1,0 +1,297 @@
+// Interface implemented by both the mock and HTTP clients.
+
+import type {
+  Agent,
+  AgentGraph,
+  AvailableModel,
+  ChatAttachment,
+  ChatMessage,
+  CoverageHostEntry,
+  CoverageStats,
+  CreateInterceptionRuleInput,
+  CreateKnowledgeInput,
+  CreateReportInput,
+  DecideInterceptionEventInput,
+  DraftChatInput,
+  DraftChatOutput,
+  EngagementMemory,
+  EventMsg,
+  FileMeta,
+  Finding,
+  FindingStatus,
+  Host,
+  InterceptionEvent,
+  InterceptionMode,
+  InterceptionRule,
+  IntelGraph,
+  ID,
+  KnowledgeEntry,
+  Listener,
+  ListQuery,
+  LootItem,
+  MemorySearchInput,
+  NgrokStatus,
+  Notification,
+  NotificationFeed,
+  Proxy,
+  ProviderCatalogEntry,
+  ProviderKeyStatus,
+  EvidenceEntry,
+  ProxyEntry,
+  ProxyTestResult,
+  Report,
+  Run,
+  Server,
+  ServerRole,
+  ServerTestResult,
+  Session,
+  SessionKind,
+  SessionServer,
+  NoiseProfile,
+  SetProviderKeyInput,
+  SetupStatus,
+  UpdateKnowledgeInput,
+  UpdateProxyInput,
+  UpdateServerInput,
+  Settings,
+  Shell,
+  User,
+  Capabilities,
+  SystemVersion,
+  UpdateStarted,
+} from './types';
+
+export type Unsubscribe = () => void;
+
+export interface CreateSessionInput {
+  name: string;
+  client: string;
+  kind?: SessionKind;
+  source?: string;
+  scope: string[];
+  targets: string[];
+  roe?: string;
+  brief?: string;
+  serverId?: ID;
+  proxyId?: ID;
+  provider?: string;
+  model?: string;
+  noiseProfile?: NoiseProfile;
+  interceptionMode?: InterceptionMode;
+  servers?: AttachServerInput[];
+}
+
+export interface AttachServerInput {
+  serverId: ID;
+  role: ServerRole;
+}
+
+export interface UpdateSessionInput {
+  name?: string;
+  client?: string;
+  scope?: string[];
+  targets?: string[];
+  roe?: string;
+  brief?: string;
+  status?: 'active' | 'archived';
+  noiseProfile?: NoiseProfile;
+  interceptionMode?: InterceptionMode;
+}
+
+export interface CreateRunInput {
+  name: string;
+  model: string;
+  provider?: string;
+  instruction?: string;
+}
+
+export interface OpenShellInput {
+  kind: Shell['kind'];
+  label?: string;
+}
+
+export interface StartListenerInput {
+  kind: Listener['kind'];
+  bind: string;
+}
+
+export interface CreateServerInput {
+  name: string;
+  host: string;
+  region?: string;
+  username?: string;
+  authMethod?: 'password' | 'key';
+  password?: string;
+  privateKey?: string;
+}
+
+export interface CreateProxyInput {
+  label: string;
+  url: string;
+  kind: Proxy['kind'];
+  auth: 'open' | 'credentials';
+  username?: string;
+  password?: string;
+}
+
+export interface ApiClient {
+  auth: {
+    firstRun(): Promise<{ needsSetup: boolean; adminPasswordHint?: string }>;
+    login(username: string, password: string): Promise<User>;
+    me(): Promise<User | null>;
+    logout(): Promise<void>;
+  };
+  sessions: {
+    list(params?: ListQuery): Promise<Session[]>;
+    get(id: string): Promise<Session>;
+    create(input: CreateSessionInput): Promise<Session>;
+    update(id: string, input: UpdateSessionInput): Promise<Session>;
+    remove(id: string): Promise<void>;
+  };
+  sessionServers: {
+    list(sessionId: string): Promise<SessionServer[]>;
+    attach(sessionId: string, input: AttachServerInput): Promise<SessionServer[]>;
+    detach(sessionId: string, serverId: string, role: ServerRole): Promise<SessionServer[]>;
+  };
+  files: {
+    list(sessionId: string): Promise<FileMeta[]>;
+    forFinding(sessionId: string, findingId: string): Promise<FileMeta[]>;
+    upload(sessionId: string, file: File, kind?: string): Promise<FileMeta>;
+    remove(fileId: string): Promise<void>;
+    downloadUrl(fileId: string): string;
+  };
+  intel: {
+    get(sessionId: string): Promise<IntelGraph>;
+  };
+  runs: {
+    list(sessionId: string, params?: ListQuery): Promise<Run[]>;
+    get(id: string): Promise<Run>;
+    create(sessionId: string, input: CreateRunInput): Promise<Run>;
+    pause(id: string): Promise<Run>;
+    resume(id: string): Promise<Run>;
+    stop(id: string): Promise<Run>;
+  };
+  agents: {
+    graph(runId: string): Promise<AgentGraph>;
+    get(id: string): Promise<Agent>;
+  };
+  findings: {
+    list(sessionId: string, params?: ListQuery): Promise<Finding[]>;
+    get(id: string): Promise<Finding>;
+    verify(id: string): Promise<Finding>;
+    setStatus(id: string, status: FindingStatus): Promise<Finding>;
+    merge(primaryId: string, duplicateIds: string[]): Promise<Finding>;
+    retest(sessionId: string, findingId: string): Promise<Finding>;
+    retestAll(sessionId: string): Promise<{ queued: number }>;
+  };
+  shells: {
+    list(sessionId: string, params?: ListQuery): Promise<Shell[]>;
+    open(sessionId: string, input: OpenShellInput): Promise<Shell>;
+    write(id: string, data: string): Promise<void>;
+    close(id: string): Promise<void>;
+  };
+  listeners: {
+    list(sessionId: string, params?: ListQuery): Promise<Listener[]>;
+    start(sessionId: string, input: StartListenerInput): Promise<Listener>;
+  };
+  proxy: {
+    history(sessionId: string, params?: ListQuery): Promise<ProxyEntry[]>;
+    evidence(sessionId: string, findingId: string): Promise<EvidenceEntry[]>;
+    bindEvidence(sessionId: string, findingId: string, entryIds: string[]): Promise<EvidenceEntry[]>;
+  };
+  attackSurface: {
+    hosts(sessionId: string, params?: ListQuery): Promise<Host[]>;
+  };
+  loot: {
+    list(sessionId: string, params?: ListQuery): Promise<LootItem[]>;
+  };
+  coverage: {
+    stats(sessionId: string): Promise<CoverageStats>;
+    hosts(sessionId: string): Promise<CoverageHostEntry[]>;
+  };
+  reports: {
+    list(sessionId: string, params?: ListQuery): Promise<Report[]>;
+    get(id: string): Promise<Report>;
+    create(sessionId: string, input: CreateReportInput): Promise<Report>;
+    remove(id: string): Promise<void>;
+  };
+  settings: {
+    get(): Promise<Settings>;
+    save(next: Settings): Promise<Settings>;
+    providers(): Promise<ProviderCatalogEntry[]>;
+    providerKeys(): Promise<ProviderKeyStatus[]>;
+    setProviderKey(input: SetProviderKeyInput): Promise<ProviderKeyStatus>;
+    removeProviderKey(providerId: string): Promise<void>;
+    availableModels(): Promise<AvailableModel[]>;
+    ngrokStatus(): Promise<NgrokStatus>;
+    setNgrokToken(token: string): Promise<NgrokStatus>;
+    clearNgrokToken(): Promise<void>;
+    setupStatus(): Promise<SetupStatus>;
+    dismissSetupAction(action: string): Promise<SetupStatus>;
+  };
+  ai: {
+    draftChat(input: DraftChatInput): Promise<DraftChatOutput>;
+  };
+  servers: {
+    list(params?: ListQuery): Promise<Server[]>;
+    get(id: string): Promise<Server>;
+    create(input: CreateServerInput): Promise<Server>;
+    update(id: string, input: UpdateServerInput): Promise<Server>;
+    test(id: string): Promise<ServerTestResult>;
+    remove(id: string): Promise<void>;
+  };
+  proxies: {
+    list(params?: ListQuery): Promise<Proxy[]>;
+    get(id: string): Promise<Proxy>;
+    create(input: CreateProxyInput): Promise<Proxy>;
+    update(id: string, input: UpdateProxyInput): Promise<Proxy>;
+    test(id: string): Promise<ProxyTestResult>;
+    remove(id: string): Promise<void>;
+  };
+  chat: {
+    history(runId: string, params?: ListQuery): Promise<ChatMessage[]>;
+    send(runId: string, text: string, opts?: { attachments?: ChatAttachment[]; priority?: boolean }): Promise<ChatMessage>;
+    subscribe(runId: string, cb: (m: ChatMessage) => void): Unsubscribe;
+  };
+  events: {
+    history(runId: string, params?: ListQuery): Promise<EventMsg[]>;
+    subscribe(runId: string, cb: (e: EventMsg) => void): Unsubscribe;
+  };
+  shellIO: {
+    subscribe(shellId: string, cb: (chunk: string) => void): Unsubscribe;
+  };
+  browser: {
+    start(sessionId: string): Promise<{ ok: boolean; detail?: string }>;
+    control(sessionId: string, owner: 'operator' | 'agent'): Promise<{ owner: string }>;
+    vncUrl(sessionId: string): string;
+  };
+  device: {
+    screenUrl(sessionId: string): string;
+  };
+  system: {
+    version(): Promise<SystemVersion>;
+    update(): Promise<UpdateStarted>;
+    capabilities(): Promise<Capabilities>;
+  };
+  notifications: {
+    list(params?: ListQuery): Promise<NotificationFeed>;
+    markRead(id: string): Promise<NotificationFeed>;
+    markAllRead(): Promise<NotificationFeed>;
+    subscribe(cb: (n: Notification) => void): Unsubscribe;
+  };
+  interceptions: {
+    listRules(sessionId: string): Promise<InterceptionRule[]>;
+    createRule(sessionId: string, input: CreateInterceptionRuleInput): Promise<InterceptionRule>;
+    deleteRule(sessionId: string, ruleId: string): Promise<void>;
+    listEvents(sessionId: string, params?: ListQuery): Promise<InterceptionEvent[]>;
+    decideEvent(sessionId: string, eventId: string, input: DecideInterceptionEventInput): Promise<InterceptionEvent>;
+  };
+  memory: {
+    engagements(params?: ListQuery): Promise<EngagementMemory[]>;
+    knowledge(params?: ListQuery): Promise<KnowledgeEntry[]>;
+    createKnowledge(input: CreateKnowledgeInput): Promise<KnowledgeEntry>;
+    updateKnowledge(id: string, input: UpdateKnowledgeInput): Promise<KnowledgeEntry>;
+    deleteKnowledge(id: string): Promise<void>;
+    search(input: MemorySearchInput): Promise<Array<EngagementMemory | KnowledgeEntry>>;
+  };
+}
