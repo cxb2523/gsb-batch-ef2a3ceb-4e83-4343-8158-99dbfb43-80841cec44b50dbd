@@ -180,11 +180,11 @@ The report groups refusals by cause.
 | class | what it means | what to do |
 |---|---|---|
 | `exploitation` | the `brute`, `exploit`, `dos`, `malware` or `fuzzer` category, a request that changes state, or a method a declarative check may not use | Nothing. The format observes and never attacks; this is deliberate. |
-| `logic` | a computed path or payload, three or more requests, two unrelated requests | Candidate for the scanner's second-level SDK, where a script subprocess may run real code. |
+| `logic` | a computed path or payload, three or more requests, two unrelated requests, or a dependent two-step check whose capture pattern has no group or several, or whose value is computed rather than read from the first reply | Candidate for the scanner's second-level SDK, where a script subprocess may run real code. |
 | `state` | no `action`, no exchange with the target, or a request to an arbitrary URL | Usually not worth porting. A pack may only talk to the target being scanned. |
 | `routing` | a `hostrule` with no `portrule`, or a `portrule` the parser did not recognise | Check whether the script is tied to a service at all. If it is, and the rule is an unusual shape, that is worth reporting. |
 | `untranslatable pattern` | `%b`, `%f`, a position capture or a back-reference, none of which exist in RE2 | Nothing automatic. Rewriting the pattern by hand is sometimes possible; the report quotes the exact pattern. |
-| `weak assertions` | nothing could be asserted about the reply, or the only evidence is shorter than `--min-marker` with no product anchor | Consider `--min-marker`, below, but read the warning there first. |
+| `weak assertions` | nothing could be asserted about the reply, a step asserts nothing at all, a final step asserts only a status, or the only evidence is shorter than `--min-marker` with no product anchor | Consider `--min-marker`, below, but read the warning there first. A step that asserts nothing or a final step with only a status would be dropped by the compiler, so it is refused here instead. |
 | `generation error` | the check was built but then failed the compiler's own rules | A bug in this converter. `--strict` turns it into a failed build. |
 
 An entry marked *candidate for a second-level script* is something this format

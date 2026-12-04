@@ -62,6 +62,9 @@ reference packs so that it refuses exactly what they say it must.
 | one `http.get` / `http.head` with a literal path | an `http` step |
 | `for _, p in ipairs({"/a", "/b"}) do http.get(…, p)` | `paths` — "any of them proves it" |
 | two requests where the second uses a value from the first | two steps with `capture` and `{{name}}` |
+| — that value read with `string.match(resp.body, "…(…)…")` | a first step with one `capture` (exactly one group); a capture-only step repeats that regexp in its `expect` so it still validates |
+| — two values spliced into one path | two captures, one per `{{name}}` |
+| — a path built in a local variable first | the one-level indirection is followed |
 | `port.version.product` / `port.version.version` | **`detect`** — the point of the whole exercise |
 | `string.match` / `string.find` over body and headers | `expect.re`, `body_all`, `header`, `not` |
 | `resp.status ~= 200 then return end` | `expect.status` |
@@ -78,11 +81,11 @@ ones §11.2 of the specification asks for.
 | class | when |
 |---|---|
 | `exploitation` | the `brute`, `exploit`, `dos`, `malware` or `fuzzer` category; `http.post`/`put`/`delete`; a method a declarative check may not use |
-| `logic` | a computed path or payload, three or more requests, two unrelated requests, several `socket:send` calls |
+| `logic` | a computed path or payload, three or more requests, two unrelated requests, several `socket:send` calls, a dependency whose capture pattern has no group or several, or a value that is computed rather than read from the first reply |
 | `state` | no `action`, no exchange with the target, a request to an arbitrary URL |
 | `routing` | a `hostrule` with no `portrule`, an unrecognised `portrule` |
 | `untranslatable pattern` | `%b`, `%f`, a position capture, a back-reference — none exist in RE2 |
-| `weak assertions` | nothing could be asserted, or the only evidence is shorter than `--min-marker` with no product anchor |
+| `weak assertions` | nothing could be asserted, a step that asserts nothing, a final step that only asserts a status, or the only evidence is shorter than `--min-marker` with no product anchor |
 | `generation error` | a defect in this converter: the check was built but failed the compiler rules. `--strict` turns it into a non-zero exit |
 
 What the report marks as *candidate for a second-level script* is beyond this
@@ -108,6 +111,19 @@ equivalent is a reason to drop the check, not to emit a broken regexp.
 **`verified` is never claimed.** It asserts that vulnerable behaviour was
 observed, not that a script printed something. The scanner derives it from how
 specific the match was, which is what §8 recommends.
+
+**A capture and its placeholder are one decision, not two.** When the second
+request's path is built from a value the first reply carried, the first step
+must define a `capture` — with a `re` of exactly one group — and the second path
+must spell it `{{name}}`. If the first step has nothing else to assert, that
+same regexp becomes its `expect`, so a step that only takes a value still
+validates. The name is normalised to `^[a-z0-9_]+$` and used verbatim in both
+places, so they cannot drift apart. When the dependency cannot be expressed
+safely — the pattern has no group or several, the value comes from a
+computation or a `string.find` (which returns a position, not the substring),
+or two values would collapse onto one name — the check is refused with the
+reason, never emitted half-built. The tests for it are in
+`tests/test_build.py::TestDependencyRefusals`.
 
 ## Output quality
 
@@ -152,13 +168,13 @@ produces a refusal with a reason rather than a check made up on a guess.
 python3 -m unittest discover -s tests -t . -q
 ```
 
-79 tests: pattern translation, Lua parsing, the sense of conditions, exchange
-shapes, the refusal rules, pack inspection, and an end-to-end run over
-`tests/fixtures/` — eleven synthetic scripts in the shape of real NSE, written
-from scratch for this suite, six translatable and five not. The
-validator is separately checked against the reference corpus in `docs/check-pack/examples/`:
-it must refuse all nine checks in `refusals.json` and accept every other pack
-without a single complaint.
+93 tests: pattern translation, Lua parsing, the sense of conditions, exchange
+shapes, two-step capture and its refusals, the refusal rules, pack inspection,
+and an end-to-end run over `tests/fixtures/` — eleven synthetic scripts in the
+shape of real NSE, written from scratch for this suite, six translatable and
+five not. The validator is separately checked against the reference corpus in
+`docs/check-pack/examples/`: it must refuse all nine checks in `refusals.json`
+and accept every other pack without a single complaint.
 
 ## Implementation boundaries
 

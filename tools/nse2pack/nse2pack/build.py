@@ -91,8 +91,15 @@ class _Exchange:
     method: str = "GET"
     payload: bytes = b""
     pos: int = 0
-    capture: dict | None = None     # {"as", "from", "re"} — capture taken in this step
+    captures: list[dict] = field(default_factory=list)  # {"as", "from?", "header?", "re"}
     path_span: tuple[int, int] | None = None   # where the path is written in the script
+
+
+@dataclass
+class _CaptureFailure:
+    """Why a value used by the second request cannot be turned into a ``capture``."""
+    reason: str
+    kind: str = KIND_LOGIC
 
 
 @dataclass
@@ -153,6 +160,12 @@ def _assigned_names(s: NseScript, call_start: int) -> list[str]:
     head = s.text[statement_start(s.masked, call_start):call_start]
     m = re.search(r"(?:local\s+)?([A-Za-z_][\w,\s]*?)\s*=\s*$", head)
     return [n.strip() for n in m.group(1).split(",") if n.strip()] if m else []
+
+
+def _single_assigned_name(s: NseScript, call_start: int) -> str | None:
+    """The name of a lone ``local x = …``; ``None`` for a multi-assignment."""
+    names = _assigned_names(s, call_start)
+    return names[0] if len(names) == 1 else None
 
 
 def _response_var(s: NseScript, call_start: int, prefer_second: bool) -> str | None:
@@ -366,6 +379,9 @@ def _read_http(s: NseScript, http_calls: list) -> list[_Exchange] | Skip:
 
     if len(exchanges) == 2:
         chained = _chain_two(s, exchanges)
+        if isinstance(chained, _CaptureFailure):
+            return Skip(s.name, chained.reason, chained.kind,
+                        script_candidate=chained.kind == KIND_LOGIC)
         if chained is not None:
             return chained
         return Skip(s.name, "two http requests, but the second does not use a value "
@@ -402,8 +418,14 @@ def _loop_paths(s: NseScript, path_span: tuple[int, int]) -> list[str]:
     return []
 
 
-def _chain_two(s: NseScript, exchanges: list[_Exchange]) -> list[_Exchange] | None:
-    """The second request substitutes a value from the first — ``capture`` + ``{{name}}``."""
+def _chain_two(s: NseScript, exchanges: list[_Exchange]) -> list[_Exchange] | _CaptureFailure | None:
+    """The second request substitutes a value from the first — ``capture`` + ``{{name}}``.
+
+    ``None`` means the second request does not visibly depend on the first at all.
+    A :class:`_CaptureFailure` means the dependency is there but cannot be expressed
+    safely: the value is computed rather than read from a response, or the matching
+    Lua pattern does not have exactly one capturing group.
+    """
     first, second = exchanges
     if first.path is None or not first.path.startswith(("/", "?")):
         return None
@@ -411,11 +433,19 @@ def _chain_two(s: NseScript, exchanges: list[_Exchange]) -> list[_Exchange] | No
     if span is None:
         return None
     expr = s.text[span[0]:span[1]].strip()
+    if _ID.match(expr) and ".." not in expr:
+        # ``local p = "/api?x=" .. tok`` then ``http.get(…, p)`` — follow one
+        # level of indirection to the expression that builds the path.
+        sub = _concatenation_of(s, expr)
+        if sub is None:
+            return None
+        span = sub
+        expr = s.text[span[0]:span[1]].strip()
     if ".." not in expr:
         return None
 
     parts: list[str] = []
-    used: set[str] = set()
+    captures: list[dict] = []
     offset = 0
     for raw in expr.split(".."):
         lo = span[0] + s.text[span[0]:span[1]].find(raw, offset)
@@ -423,30 +453,63 @@ def _chain_two(s: NseScript, exchanges: list[_Exchange]) -> list[_Exchange] | No
         offset += len(raw) + 2
         piece = raw.strip()
         literal = s.literal_at(lo, hi)
+        if literal is None and _ID.match(piece):
+            literal = _resolve_string(s, (lo, hi))
         if literal is not None:
             parts.append(literal)
             continue
         if not _ID.match(piece):
-            return None
+            return _CaptureFailure("the second request's path is computed, not built "
+                                   "from literal parts and a value read from the first reply")
         capture = _capture_for(s, first, piece)
+        if isinstance(capture, _CaptureFailure):
+            return capture
         if capture is None:
-            return None
-        used.add(capture["as"])
-        first.capture = capture
-        parts.append("{{%s}}" % capture["as"])
+            return _CaptureFailure(
+                "the value in the second request's path is computed, not read from "
+                "the first reply — the capture cannot be expressed")
+        name = capture["as"]
+        existing = next((c for c in captures if c["as"] == name), None)
+        if existing is None:
+            captures.append(capture)
+        elif not _same_capture(existing, capture):
+            return _CaptureFailure(
+                "two different values in the second path both reduce to the capture "
+                "name %r; the dependency cannot be expressed safely" % name)
+        parts.append("{{%s}}" % name)
 
     path = "".join(parts)
-    if not path.startswith(("/", "?")) or not used:
+    if not path.startswith(("/", "?")) or not captures:
         return None
     second.path = path
+    first.captures = captures
     return [first, second]
 
 
-def _capture_for(s: NseScript, first: _Exchange, var: str) -> dict | None:
+def _same_capture(a: dict, b: dict) -> bool:
+    return (a.get("re"), a.get("from", "body"), a.get("header")) == \
+           (b.get("re"), b.get("from", "body"), b.get("header"))
+
+
+def _concatenation_of(s: NseScript, name: str) -> tuple[int, int] | None:
+    """Where a local variable's value is written, when that value is a ``..`` chain."""
+    pattern = re.compile(r"(?<![A-Za-z_0-9])(?:local\s+)?" + re.escape(name)
+                         + r"\s*=\s*")
+    for m in pattern.finditer(s.action_masked):
+        lo = s.action_lo + m.end()
+        end = s.text.find("\n", lo)
+        hi = len(s.text) if end < 0 else end
+        if ".." in s.text[lo:hi]:
+            return lo, hi
+    return None
+
+
+def _capture_for(s: NseScript, first: _Exchange, var: str) -> dict | _CaptureFailure | None:
     """``local tok = string.match(resp.body, "…(…)…")`` → the ``capture`` field."""
     if not first.var:
         return None
     aliases = _body_aliases(s, first.var)
+    found = None
     for name, receiver, sep, method, pos, args, close in _calls(s):
         if method not in ("match", "find"):
             continue
@@ -465,22 +528,47 @@ def _capture_for(s: NseScript, first: _Exchange, var: str) -> dict | None:
         header = _HEADER_RECEIVER.match(target)
         if target not in aliases and not (header and header.group(1) == first.var):
             continue
-        pattern = s.literal_at(*pat_span)
-        if pattern is None:
-            continue
-        try:
-            translated = translate(pattern)
-        except Untranslatable:
-            return None
-        if translated.groups != 1:
-            return None
-        name_clean = re.sub(r"[^a-z0-9_]", "", var.lower()) or "tok"
-        capture = {"as": name_clean, "re": translated.pattern}
-        if header:
-            capture["from"] = "header"
-            capture["header"] = header.group(2).lower()
-        return capture
-    return None
+        found = (header, pat_span, method, args, pos)
+        break
+
+    if found is None:
+        return None
+    header, pat_span, method, args, found_pos = found
+    if method == "find":
+        # ``string.find`` returns the match position first; a single assignment
+        # binds a position, not a captured substring.  (``local s, e, tok =
+        # string.find(...)`` does yield the capture, but that multi-assignment
+        # is refused below as unsafe to map onto one placeholder.)
+        return _CaptureFailure("the value is read with string.find, which returns a "
+                               "position, not a captured substring; only string.match "
+                               "yields the value")
+    pattern = s.literal_at(*pat_span)
+    if pattern is None:
+        return _CaptureFailure("the pattern that reads the captured value is computed, "
+                               "not a literal Lua pattern")
+    try:
+        translated = translate(pattern)
+    except Untranslatable:
+        return _CaptureFailure("the Lua pattern %r that reads the captured value has "
+                               "no RE2 equivalent; the capture cannot be expressed"
+                               % pattern, KIND_PATTERN)
+    if translated.groups != 1:
+        return _CaptureFailure(
+            "the Lua pattern %r has %d capturing groups; a capture needs exactly one"
+            % (pattern, translated.groups))
+    if _single_assigned_name(s, found_pos) != var:
+        # ``local a, b = string.match(...)`` would bind the value to a different
+        # name than the one substituted into the path.
+        return _CaptureFailure(
+            "the captured value is bound by a multi-assignment, so the placeholder "
+            "cannot be matched to it safely")
+
+    name_clean = re.sub(r"[^a-z0-9_]", "", var.lower()) or "tok"
+    capture = {"as": name_clean, "re": translated.pattern}
+    if header:
+        capture["from"] = "header"
+        capture["header"] = header.group(2).lower()
+    return capture
 
 
 # ----------------------------------------------------------------- assertions
@@ -792,7 +880,7 @@ def convert(s: NseScript, products: dict[str, str] | None = None,
     all_assertions: list[_Assertion] = []
 
     for idx, exchange in enumerate(exchanges):
-        capture = exchange.capture
+        captures = exchange.captures
         assertions, rejected = _read_assertions(s, exchange)
         rejected_patterns.extend(rejected)
         all_assertions.extend(assertions)
@@ -800,9 +888,26 @@ def convert(s: NseScript, products: dict[str, str] | None = None,
         header_tests = _read_header_presence(s, exchange)
         expect = _expect_from(assertions, statuses, header_tests)
 
-        if capture and not {k for k in expect if k != "status"}:
-            # A step that only takes a value still has to assert something.
-            expect["re"] = [capture["re"]]
+        if captures and not {k for k in expect if k != "status"}:
+            # A step that only takes a value still has to assert something: the
+            # capture regexp is the only thing the step looks for, so it doubles
+            # as the step's expectation.
+            expect["re"] = [c["re"] for c in captures]
+
+        if not expect:
+            # Every step must assert something (§4.3); an empty expect matches every
+            # reply and the compiler drops the whole check.
+            if rejected_patterns and not all_assertions:
+                built.skips.append(Skip(s.name, "the Lua pattern has no RE2 equivalent: %s"
+                                        % rejected_patterns[0], KIND_PATTERN))
+            elif len(exchanges) == 1:
+                built.skips.append(Skip(s.name, "no assertion about the reply could be "
+                                        "read from action", KIND_WEAK, script_candidate=True))
+            else:
+                built.skips.append(Skip(s.name, "step %d makes a request but asserts "
+                                        "nothing about the reply" % (idx + 1),
+                                        KIND_WEAK, script_candidate=True))
+            return built
 
         step: dict = {}
         if exchange.kind == "http":
@@ -819,8 +924,8 @@ def convert(s: NseScript, products: dict[str, str] | None = None,
                           if exchange.payload else "", "recv_max": _RECV_MAX}
             step[exchange.kind] = conn
         step["expect"] = expect
-        if capture:
-            step["capture"] = [capture]
+        if captures:
+            step["capture"] = list(captures)
         steps.append(step)
 
     # Evidence counts as structural when the check is narrow even without a long
@@ -837,6 +942,18 @@ def convert(s: NseScript, products: dict[str, str] | None = None,
                                     % rejected_patterns[0], KIND_PATTERN))
         else:
             built.skips.append(Skip(s.name, problem, KIND_WEAK, script_candidate=True))
+        return built
+
+    # A finding needs something to report: a step that only asserts a status
+    # cannot support one (§4.3).  Refuse rather than emit a check the compiler
+    # would drop for that one reason.  Mirrors the validator exactly: an empty
+    # value does not count as an assertion, and a nested ``not`` does.
+    meaningful = [k for k in final_expect
+                  if k != "not" and final_expect[k] not in (None, [], {})]
+    if ("vuln" in s.categories or not detect) and \
+            set(meaningful) == {"status"} and "not" not in final_expect:
+        built.skips.append(Skip(s.name, "the final step asserts only a status, which "
+                            "cannot support a finding", KIND_WEAK))
         return built
 
     check: dict = {"id": _check_id(s.name), "match": {}, "steps": steps}

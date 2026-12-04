@@ -4,6 +4,7 @@ import unittest
 
 from nse2pack.build import KIND_EXPLOIT, KIND_LOGIC, KIND_PATTERN, KIND_ROUTING, convert
 from nse2pack.parser import parse_text
+from nse2pack.validate import validate_check
 
 HEAD = '''
 local comm = require "comm"
@@ -152,6 +153,64 @@ class TestShapes(unittest.TestCase):
         self.assertEqual(steps[0]["capture"], [{"as": "token",
                                                 "re": 'value="([a-f0-9]+)"'}])
         self.assertEqual(steps[1]["http"]["path"], "/api/status?csrf={{token}}")
+        # A capture-only step, with no assertion of its own, still asserts: the
+        # capture regexp doubles as the step's expect, or the compiler refuses it.
+        self.assertEqual(steps[0]["expect"], {"re": ['value="([a-f0-9]+)"']})
+
+    def test_capture_does_not_replace_the_steps_own_assertion(self):
+        result = build('''
+  local first = http.get(host, port, "/login")
+  if not string.find(first.body, "LOGIN-FORM-MARKER", 1, true) then return end
+  local token = string.match(first.body, 'value="([a-f0-9]+)"')
+  if not token then return end
+  local second = http.get(host, port, "/api/status?csrf=" .. token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        first = result.checks[0]["steps"][0]
+        self.assertEqual(first["expect"]["body_all"], ["LOGIN-FORM-MARKER"])
+        self.assertEqual(first["expect"]["re"], ['value="([a-f0-9]+)"'])
+
+    def test_two_captured_values_in_one_path(self):
+        result = build('''
+  local first = http.get(host, port, "/login")
+  local a = string.match(first.body, 'a=([a-f0-9]+)')
+  local b = string.match(first.body, 'b=([a-f0-9]+)')
+  if not a or not b then return end
+  local second = http.get(host, port, "/api?x=" .. a .. "&y=" .. b)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        check = result.checks[0]
+        first = check["steps"][0]
+        self.assertEqual([c["as"] for c in first["capture"]], ["a", "b"])
+        self.assertEqual(first["expect"], {"re": ["a=([a-f0-9]+)", "b=([a-f0-9]+)"]})
+        self.assertEqual(check["steps"][1]["http"]["path"], "/api?x={{a}}&y={{b}}")
+        self.assertEqual(validate_check(check), [])
+
+    def test_capture_name_is_normalised_to_the_placeholder_grammar(self):
+        result = build('''
+  local first = http.get(host, port, "/login")
+  local Token = string.match(first.body, 'value="([a-f0-9]+)"')
+  if not Token then return end
+  local second = http.get(host, port, "/api/status?csrf=" .. Token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        check = result.checks[0]
+        self.assertEqual(check["steps"][0]["capture"][0]["as"], "token")
+        self.assertEqual(check["steps"][1]["http"]["path"], "/api/status?csrf={{token}}")
+        self.assertEqual(validate_check(check), [])
+
+    def test_path_built_through_a_local_variable(self):
+        result = build('''
+  local first = http.get(host, port, "/login")
+  local token = string.match(first.body, 'value="([a-f0-9]+)"')
+  if not token then return end
+  local path = "/api/status?csrf=" .. token
+  local second = http.get(host, port, path)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        check = result.checks[0]
+        self.assertEqual(check["steps"][1]["http"]["path"], "/api/status?csrf={{token}}")
+        self.assertEqual(validate_check(check), [])
 
     def test_header_presence_and_absence(self):
         present = build('''
@@ -184,6 +243,104 @@ class TestShapes(unittest.TestCase):
                          [{"name": "server", "re": "nginx/([0-9.]+)"}])
         self.assertEqual(check["detect"]["version"],
                          {"from": "header", "header": "server", "re": "nginx/([0-9.]+)"})
+
+
+class TestDependencyRefusals(unittest.TestCase):
+    """A dependency that cannot be expressed safely is refused, not half-emitted."""
+
+    def _skip(self, body):
+        result = build(body)
+        self.assertEqual(result.checks, [])
+        return result.skips[0]
+
+    def test_capture_pattern_with_no_group(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  local token = string.match(first.body, "csrf=[a-z]+")
+  if not token then return end
+  local second = http.get(host, port, "/api?csrf=" .. token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        self.assertEqual(skip.kind, KIND_LOGIC)
+        self.assertIn("0 capturing groups", skip.reason)
+
+    def test_capture_pattern_with_two_groups(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  local token = string.match(first.body, "([a-z]+)=([a-f0-9]+)")
+  if not token then return end
+  local second = http.get(host, port, "/api?csrf=" .. token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        self.assertEqual(skip.kind, KIND_LOGIC)
+        self.assertIn("2 capturing groups", skip.reason)
+
+    def test_value_from_a_computation(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  local token = hash(first.body)
+  if not token then return end
+  local second = http.get(host, port, "/api?csrf=" .. token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        self.assertEqual(skip.kind, KIND_LOGIC)
+        self.assertIn("computed", skip.reason)
+
+    def test_two_values_that_would_collide_on_one_capture_name(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  local Token = string.match(first.body, "a=([a-f0-9]+)")
+  local token = string.match(first.body, "b=([a-f0-9]+)")
+  if not Token or not token then return end
+  local second = http.get(host, port, "/api?x=" .. Token .. "&y=" .. token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        self.assertEqual(skip.kind, KIND_LOGIC)
+        self.assertIn("capture name", skip.reason)
+
+    def test_plain_find_returns_a_position_not_the_value(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  local token = string.find(first.body, 'value="([a-f0-9]+)"', 1, true)
+  if not token then return end
+  local second = http.get(host, port, "/api?csrf=" .. token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        self.assertIn("position", skip.reason)
+
+    def test_find_with_a_group_is_also_a_position_when_singly_assigned(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  local token = string.find(first.body, 'value="([a-f0-9]+)"')
+  if not token then return end
+  local second = http.get(host, port, "/api?csrf=" .. token)
+  if string.find(second.body, '"ok"', 1, true) then return "reachable" end
+''')
+        self.assertIn("position", skip.reason)
+
+    def test_a_step_that_asserts_nothing_is_refused(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  local token = string.match(first.body, 'value="([a-f0-9]+)"')
+  if not token then return end
+  local second = http.get(host, port, "/api?csrf=" .. token)
+  return "reachable"
+''')
+        self.assertEqual(skip.kind, "weak assertions")
+        self.assertIn("asserts nothing", skip.reason)
+
+    def test_status_only_final_step_cannot_support_a_finding(self):
+        skip = self._skip('''
+  local first = http.get(host, port, "/login")
+  if not string.find(first.body, "LOGIN-FORM-MARKER", 1, true) then return end
+  local token = string.match(first.body, 'value="([a-f0-9]+)"')
+  if not token then return end
+  local second = http.get(host, port, "/api?csrf=" .. token)
+  if second.status ~= 200 then return end
+  return "reachable"
+''')
+        self.assertEqual(skip.kind, "weak assertions")
+        self.assertIn("only a status", skip.reason)
 
 
 class TestRefusals(unittest.TestCase):

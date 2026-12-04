@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from nse2pack.cli import main
-from nse2pack.validate import validate_check, validate_pack
+from nse2pack.validate import ROUTE_OWN, ROUTE_SWEEP, route_of, validate_check, validate_pack
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -91,3 +91,23 @@ class TestEndToEnd(unittest.TestCase):
             run(Path(loose), "--min-marker", "5")
             report = json.loads((Path(loose) / "report.json").read_text(encoding="utf-8"))
             self.assertIn("http-git", {c["script"] for c in report["converted"]})
+
+    def _checks(self) -> dict:
+        packs = {e["file"]: json.loads((self.out / e["file"]).read_text(encoding="utf-8"))
+                 for e in self.report["packs"]}
+        return {c["id"]: c for pack in packs.values() for c in pack["checks"]}
+
+    def test_two_step_capture_is_complete_and_routes_to_its_own_row(self):
+        check = self._checks()["http-two-requests"]
+        first, second = check["steps"]
+        # The first step captures, and asserts the same regexp so it validates.
+        self.assertEqual(first["capture"], [{"as": "token", "re": 'value="([a-f0-9]+)"'}])
+        self.assertEqual(first["expect"], {"re": ['value="([a-f0-9]+)"']})
+        # The second path refers to the capture by name.
+        self.assertEqual(second["http"]["path"], "/api/status?csrf={{token}}")
+        self.assertEqual(route_of(check)[0], ROUTE_OWN)
+        self.assertEqual(validate_check(check), [])
+
+    def test_single_step_get_still_rides_the_sweep(self):
+        check = self._checks()["http-server-header"]
+        self.assertEqual(route_of(check)[0], ROUTE_SWEEP)
