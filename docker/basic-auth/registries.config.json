@@ -1,0 +1,24 @@
+{
+  "registries": [
+    {
+      "name": "Dev Registry",
+      "api": "http://registry-dev:5000",
+      "auth": {
+        "type": "none"
+      },
+      "allowHttp": false,
+      "skipTlsVerify": false
+    },
+    {
+      "name": "Auth Registry",
+      "api": "http://nginx-proxy:5004",
+      "auth": {
+        "type": "basic",
+        "username": "admin",
+        "password": "secret"
+      },
+      "allowHttp": false,
+      "skipTlsVerify": false
+    }
+  ]
+}
