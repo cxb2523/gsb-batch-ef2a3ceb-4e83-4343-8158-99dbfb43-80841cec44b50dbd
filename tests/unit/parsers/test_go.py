@@ -43,7 +43,11 @@ class TestGo:
         assert result.location.end_line == 8
         assert result.location.start_column == 9
         assert result.location.end_column == 16
-        assert result.level == Level.ERROR
+        # Rule IDs are matched case-insensitively, so ``go002`` suppresses
+        # the GO002 result and is normalized to the canonical rule ID.
+        assert result.level == Level.NOTE
+        assert result.suppression is not None
+        assert result.suppression.rules == {"GO002"}
         assert result.rank == -1.0
 
     def test_suppress_multiline(self):

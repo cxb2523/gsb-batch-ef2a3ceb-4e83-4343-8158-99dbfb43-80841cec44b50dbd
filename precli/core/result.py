@@ -11,6 +11,9 @@ from precli.core.location import Location
 from precli.core.suppression import Suppression
 from precli.rules import Rule
 
+#: Message shown for a result whose suppression is active.
+SUPPRESSION_MESSAGE = "This issue is being suppressed via an inline comment."
+
 
 class Result:
     def __init__(
@@ -41,11 +44,23 @@ class Result:
         else:
             self._message = Rule.get_by_id(self._rule_id).message
         self._fixes = fixes if fixes is not None else []
-        self._suppression = suppression
+
+        # The suppression is the single source of truth for the result
+        # lifecycle. While active it swaps the level, message and fixes to
+        # their suppressed values; the pre-suppression values are retained
+        # here so clearing the suppression restores them exactly.
+        self._suppression: Optional[Suppression] = None
+        self._unsuppressed_level: Optional[Level] = None
+        self._unsuppressed_message: Optional[str] = None
+        self._unsuppressed_fixes: Optional[list[Fix]] = None
+
         if snippet is not None:
             self._snippet = snippet
         else:
             self._init_snippet(artifact)
+
+        if suppression is not None:
+            self.suppression = suppression
 
     def _init_snippet(self, artifact: Artifact):
         if artifact is not None:
@@ -108,17 +123,19 @@ class Result:
         """
         The result severity level.
 
-        If the result is being supporessed, then the level is set to NOTE.
+        Setting a suppression switches the level to NOTE; clearing the
+        suppression restores the level held before suppression.
         """
-        return self._level if self._suppression is None else Level.NOTE
+        return self._level
 
     @property
     def message(self) -> str:
-        """The result issue message."""
-        if self._suppression is None:
-            return self._message
-        else:
-            return "This issue is being suppressed via an inline comment."
+        """The result issue message.
+
+        While suppressed this is the suppression notice; clearing the
+        suppression restores the original issue message.
+        """
+        return self._message
 
     @property
     def rank(self) -> float:
@@ -132,8 +149,12 @@ class Result:
 
     @property
     def fixes(self) -> list[Fix]:
-        """The suggested fixes for the issue."""
-        return self._fixes if self._suppression is None else []
+        """The suggested fixes for the issue.
+
+        Suppressed results expose no fixes; clearing the suppression restores
+        the original fix suggestions.
+        """
+        return self._fixes
 
     @property
     def suppression(self) -> Optional[Suppression]:
@@ -141,9 +162,40 @@ class Result:
         return self._suppression
 
     @suppression.setter
-    def suppression(self, suppression: Suppression):
-        """Set the suppression of this result"""
+    def suppression(self, suppression: Optional[Suppression]):
+        """Set or clear the suppression of this result.
+
+        Assigning a :class:`Suppression` immediately moves the result into
+        its suppressed lifecycle state: the level becomes ``NOTE``, the
+        message becomes the suppression notice and the fixes are cleared.
+        Assigning ``None`` restores the level, message and fixes that were
+        in place before the suppression was applied. The snippet is never
+        touched because it describes the original source location.
+        """
+        if suppression is None:
+            if self._suppression is not None:
+                self._level = self._unsuppressed_level
+                self._message = self._unsuppressed_message
+                self._fixes = self._unsuppressed_fixes
+                self._unsuppressed_level = None
+                self._unsuppressed_message = None
+                self._unsuppressed_fixes = None
+            self._suppression = None
+            return
+
+        if self._suppression is None:
+            # Capture the active (pre-suppression) lifecycle values only on
+            # the transition from unsuppressed to suppressed so that
+            # replacing one suppression with another does not overwrite the
+            # values needed for restoration.
+            self._unsuppressed_level = self._level
+            self._unsuppressed_message = self._message
+            self._unsuppressed_fixes = self._fixes
+
         self._suppression = suppression
+        self._level = Level.NOTE
+        self._message = SUPPRESSION_MESSAGE
+        self._fixes = []
 
     @property
     def snippet(self) -> str:

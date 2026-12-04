@@ -1,5 +1,6 @@
 # Copyright 2025 Secure Sauce LLC
 import importlib
+import re
 from abc import ABC
 from abc import abstractmethod
 from importlib.metadata import entry_points
@@ -14,7 +15,6 @@ from precli.core.location import Location
 from precli.core.result import Result
 from precli.core.suppression import Suppression
 from precli.core.symtab import Symbol
-from precli.rules import Rule
 
 
 class Parser(ABC):
@@ -26,6 +26,24 @@ class Parser(ABC):
 
     Each parser is designed to operate on a specific programming language.
     """
+
+    # Matches an inline suppression directive. The keyword and the rule
+    # references are matched case-insensitively so that comments such as
+    # ``# SUPPRESS: py004`` or ``# suppress: Reversible_One_Way_Hash`` are
+    # accepted. The rule list runs to the end of the comment or the next
+    # ``#`` (which typically introduces another tool directive).
+    SUPPRESS_COMMENT = re.compile(
+        r"\bsuppress\s*:?\s*(?P<rules>[^#\n]*)",
+        re.IGNORECASE,
+    )
+
+    # A single rule reference inside a suppression list. Rule IDs are of the
+    # form ``PY004``/``GO002``/``JAV001`` (sometimes with a suffix such as
+    # ``PY001C``) and rule names are snake_case (``improper_check``) or
+    # kebab-case (``requests-insecure-verify``). Commas and whitespace (and
+    # any other separator) delimit references, so every reference on the
+    # line is captured independently.
+    SUPPRESSED_RULE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
     def __init__(self, lang: str):
         """Initialize a new parser."""
@@ -191,6 +209,34 @@ class Parser(ABC):
             visitor_fn = getattr(self, f"visit_{node.type}", self.visit)
             visitor_fn(node.children)
 
+    def _resolve_suppressed_rules(self, rule_reference: str) -> set[str]:
+        """
+        Resolve a rule reference from a suppression comment to rule IDs.
+
+        The reference may be a rule ID (``PY004``) or a rule name
+        (``reversible_one_way_hash``), matched case-insensitively against
+        the rules supported by this parser. Rule names are CWE-derived and
+        are not unique across rule IDs (several rules can share a name),
+        so a name reference resolves to every rule carrying that name. The
+        later per-result ``rule_id`` match ensures only the alert produced
+        by a referenced rule is suppressed.
+
+        :param rule_reference: A single rule ID or rule name token.
+        :return: The canonical rule IDs matching the reference.
+        """
+        normalized = rule_reference.strip().casefold()
+        if not normalized:
+            return set()
+
+        matched_rules = set()
+        for rule in self.rules.values():
+            if rule.id.casefold() == normalized:
+                matched_rules.add(rule.id)
+            if rule.name.casefold() == normalized:
+                matched_rules.add(rule.id)
+
+        return matched_rules
+
     def visit_comment(self, nodes: list[Node]):
         comment = self.context["node"].string
 
@@ -201,14 +247,14 @@ class Parser(ABC):
         matches = suppressed.groupdict()
         suppressed_rules = matches.get("rules")
 
-        if suppressed_rules is None:
+        if suppressed_rules is None or not suppressed_rules.strip():
             return
 
         rules = set()
-        for rule in self.SUPPRESSED_RULES.finditer(suppressed_rules):
-            rule_name_or_id = rule.group(1)
-            if Rule.get_by_id(rule_name_or_id) is not None:
-                rules.add(rule_name_or_id)
+        for rule_reference in self.SUPPRESSED_RULE_TOKEN.findall(
+            suppressed_rules
+        ):
+            rules.update(self._resolve_suppressed_rules(rule_reference))
 
         if not rules:
             return
@@ -221,7 +267,11 @@ class Parser(ABC):
         prev_node = self.context["node"].prev_sibling
         node = self.context["node"]
 
-        if prev_node.end_point[0] == node.start_point[0]:
+        same_line = (
+            prev_node is not None
+            and prev_node.end_point[0] == node.start_point[0]
+        )
+        if same_line:
             self.suppressions[node.start_point[0] + 1] = suppression
         else:
             self.suppressions[node.start_point[0] + 2] = suppression

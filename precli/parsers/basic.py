@@ -1,6 +1,5 @@
 # Copyright 2025 Secure Sauce LLC
 # SPDX-License-Identifier: BUSL-1.1
-import re
 
 from precli.parsers import Parser
 
@@ -31,10 +30,6 @@ LANG_MAP = {
 class Basic(Parser):
     def __init__(self, lang: str, **config):
         super().__init__(lang)
-        self.SUPPRESS_COMMENT = re.compile(r"suppress:? (?P<rules>[^#]+)?#?")
-        self.SUPPRESSED_RULES = re.compile(
-            rf"(?:({LANG_MAP[self.lexer][1]}\d\d\dC|[a-z_]+),?)+"
-        )
 
         if "skip_tests" in config:
             self.skip_tests = config["skip_tests"]

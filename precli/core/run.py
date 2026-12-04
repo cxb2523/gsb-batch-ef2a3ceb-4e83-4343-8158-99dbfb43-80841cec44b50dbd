@@ -227,12 +227,30 @@ class Run:
                 except KeyboardInterrupt:
                     sys.exit(2)
 
+        # Suppression is the single source of truth for a result's
+        # lifecycle: a suppressed result is reported as a note regardless
+        # of its original severity, while unsuppressed results are counted
+        # by their current level. This keeps the metrics consistent with the
+        # rendered output.
+        errors = 0
+        warnings = 0
+        notes = 0
+        for result in results:
+            if result.suppression is not None:
+                notes += 1
+            elif result.level == Level.ERROR:
+                errors += 1
+            elif result.level == Level.WARNING:
+                warnings += 1
+            elif result.level == Level.NOTE:
+                notes += 1
+
         self._metrics = Metrics(
             files=len(self._artifacts),
             lines=lines,
-            errors=sum(result.level == Level.ERROR for result in results),
-            warnings=sum(result.level == Level.WARNING for result in results),
-            notes=sum(result.level == Level.NOTE for result in results),
+            errors=errors,
+            warnings=warnings,
+            notes=notes,
         )
         self._results = results
 

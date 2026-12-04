@@ -77,7 +77,11 @@ class TestPython:
         assert result.location.end_line == 4
         assert result.location.start_column == 8
         assert result.location.end_column == 11
-        assert result.level == Level.ERROR
+        # Rule IDs are matched case-insensitively, so ``py004`` suppresses
+        # the PY004 result and is normalized to the canonical rule ID.
+        assert result.level == Level.NOTE
+        assert result.suppression is not None
+        assert result.suppression.rules == {"PY004"}
         assert result.rank == -1.0
 
     def test_suppress_multiline(self):
