@@ -1,0 +1,5 @@
+# Copyright 2024 Secure Sauce LLC
+# SPDX-License-Identifier: BUSL-1.1
+flake8>=7.5.0 # Apache-2.0
+pytest>=9.2.0 # MIT
+pylint>=4.1.5 # GPLv2
