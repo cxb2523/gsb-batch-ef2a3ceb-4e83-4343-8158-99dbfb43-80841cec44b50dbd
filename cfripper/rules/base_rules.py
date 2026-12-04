@@ -60,6 +60,13 @@ class Rule(ABC):
         risk_value = risk_value or self.risk_value
         granularity = granularity or self.GRANULARITY
 
+        # Keep the rule's original mode and risk so a failure in filter evaluation
+        # cannot silently suppress the hit (e.g. a previously matched filter that
+        # set RuleMode.ALLOWED) or alter its risk level.
+        original_rule_mode = rule_mode
+        original_risk_value = risk_value
+        filter_evaluation_failed = False
+
         for rule_filter in self.rule_filters:
             try:
                 if rule_filter(**context):
@@ -71,12 +78,19 @@ class Rule(ABC):
                             filter_reason=rule_filter.reason[: self.MAX_METRIC_ARG_LENGTH],
                         )
             except Exception:
+                filter_evaluation_failed = True
                 logger.exception(
                     f"Exception raised while evaluating rule {self.__class__.__name__} "
                     f"with filter for `{rule_filter.reason}`. "
                     f"Stack: {self._config.stack_name} Account: {self._config.aws_account_id}",
                     extra=context,
                 )
+
+        if filter_evaluation_failed:
+            # Filters could not all be evaluated, so their overrides cannot be
+            # trusted: report the failure with the rule's original mode and risk.
+            rule_mode = original_rule_mode
+            risk_value = original_risk_value
 
         if rule_mode != RuleMode.ALLOWED:
             result.add_failure(
@@ -137,9 +151,17 @@ class PrincipalCheckingRule(Rule, ABC):
     It might be the case that the account the stack is being deployed in is in this set.
     This could raise false negatives in rules. If a rule should only be exempt for AWS Service
     IDs, such as ELB and ElastiCache, consider using `_get_allowed_from_config()` directly.
+
+    The computed set is cached per rule instance and keyed to the `Config` instance it was
+    derived from. Reusing a rule with a different config (or running several scans with
+    different configs in the same process) therefore recomputes the set instead of reusing
+    principals cached for another config.
     """
 
-    _valid_principals = None
+    def __init__(self, config: Optional[Config]):
+        super().__init__(config)
+        self._valid_principals: Optional[Set[str]] = None
+        self._valid_principals_config: Optional[Config] = None
 
     def _get_allowed_from_config(self, services: List[str] = None) -> Set[str]:
         if services is None:
@@ -150,15 +172,20 @@ class PrincipalCheckingRule(Rule, ABC):
             unique_list |= set(self._config.aws_service_accounts[service])
         return unique_list
 
+    def _build_valid_principals(self) -> Set[str]:
+        valid_principals = {
+            *self._config.aws_principals,
+            *self._get_allowed_from_config(),
+        }
+        if self._config.aws_account_id:
+            valid_principals.add(self._config.aws_account_id)
+        return valid_principals
+
     @property
     def valid_principals(self) -> Set[str]:
-        if self._valid_principals is None:
-            self._valid_principals = {
-                *self._config.aws_principals,
-                *self._get_allowed_from_config(),
-            }
-            if self._config.aws_account_id:
-                self._valid_principals.add(self._config.aws_account_id)
+        if self._valid_principals is None or self._valid_principals_config is not self._config:
+            self._valid_principals = self._build_valid_principals()
+            self._valid_principals_config = self._config
         return self._valid_principals
 
 

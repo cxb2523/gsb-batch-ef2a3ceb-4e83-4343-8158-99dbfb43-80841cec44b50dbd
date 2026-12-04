@@ -39,13 +39,14 @@ class CrossAccountCheckingRule(PrincipalCheckingRule, ABC):
     RESOURCE_TYPE: Resource
     PROPERTY_WITH_POLICYDOCUMENT: str
 
-    @property
-    def valid_principals(self) -> Set[str]:
-        if self._valid_principals is None:
-            self._valid_principals = self._get_allowed_from_config()
-            if self._config.aws_account_id:
-                self._valid_principals.add(self._config.aws_account_id)
-        return self._valid_principals
+    def _build_valid_principals(self) -> Set[str]:
+        # Cross-account checks must not treat `aws_principals` from the config as trusted
+        # accounts: those are principals explicitly allowed elsewhere, not the account the
+        # stack is deployed into. Only AWS service accounts and the current account qualify.
+        valid_principals = self._get_allowed_from_config()
+        if self._config.aws_account_id:
+            valid_principals.add(self._config.aws_account_id)
+        return valid_principals
 
     def invoke(self, cfmodel: CFModel, extras: Optional[Dict] = None) -> Result:
         result = Result()
