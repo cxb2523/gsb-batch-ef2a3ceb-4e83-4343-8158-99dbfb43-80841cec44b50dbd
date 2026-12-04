@@ -1,0 +1,14 @@
+/epss-kev
+/vuln-sarif
+*.exe
+*.sarif
+*.out
+/vendor/
+.DS_Store
+.idea/
+.vscode/
+
+# nse2pack (Python)
+__pycache__/
+*.pyc
+/tools/nse2pack/out/
