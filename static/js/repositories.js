@@ -290,12 +290,55 @@ function scanTagVulnerabilities(registryName, repo, tag, btn) {
     const originalHtml = btn.innerHTML;
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Scanning...';
-    
+
+    // A separate Cancel button keeps the Scan button's original onclick intact.
+    // It is removed on every terminal path via restoreButton().
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-outline-warning tag-scan-cancel-btn';
+    cancelBtn.title = 'Cancel the running scan (stops the Trivy process and releases the cache lock)';
+    cancelBtn.innerHTML = '<i class="bi bi-stop-circle"></i> Cancel';
+    btn.parentNode.insertBefore(cancelBtn, btn.nextSibling);
+    let cancelRequested = false;
+    let activeScanId = null;
+
+    function removeCancelButton() {
+        if (cancelBtn.parentNode) {
+            cancelBtn.parentNode.removeChild(cancelBtn);
+        }
+    }
+
     function restoreButton() {
         btn.disabled = false;
         btn.innerHTML = originalHtml;
+        removeCancelButton();
     }
-    
+
+    cancelBtn.addEventListener('click', function () {
+        if (cancelRequested || !activeScanId) return;
+        cancelRequested = true;
+        cancelBtn.disabled = true;
+        cancelBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Cancelling...';
+        // The RESTful cancel route; the backend also serves /api/scan-cancel/<id>.
+        fetch(`/api/scan/${encodeURIComponent(activeScanId)}/cancel`, { method: 'POST' })
+            .then(r => r.json())
+            .then(data => {
+                if (data.error) {
+                    showAlert(`Cancel request failed: ${data.error}`, 'danger');
+                    cancelBtn.disabled = false;
+                    cancelBtn.innerHTML = '<i class="bi bi-stop-circle"></i> Cancel';
+                    cancelRequested = false;
+                }
+                // The polling loop picks up the terminal 'cancelled' status.
+            })
+            .catch(err => {
+                showAlert('Cancel request failed: ' + err.message, 'danger');
+                cancelBtn.disabled = false;
+                cancelBtn.innerHTML = '<i class="bi bi-stop-circle"></i> Cancel';
+                cancelRequested = false;
+            });
+    });
+
     function finalizeScan(data) {
         const total = data.total || 0;
         const critical = data.summary?.CRITICAL || 0;
@@ -334,27 +377,37 @@ function scanTagVulnerabilities(registryName, repo, tag, btn) {
     }
     
     function pollScanStatus(scanId) {
+        activeScanId = scanId;
         fetch(`/api/scan-status/${encodeURIComponent(scanId)}`)
             .then(r => r.json())
             .then(statusData => {
-                if (statusData.error) {
-                    restoreButton();
-                    showAlert(`Scan failed: ${statusData.error}`, 'danger');
-                    return;
-                }
-                
+                // Cancelled/timeout jobs carry an explanatory error string AND a
+                // distinct status; branch on status first so they are not shown
+                // as generic failures.
                 if (statusData.status === 'completed') {
                     restoreButton();
                     finalizeScan(statusData.result || {});
+                } else if (statusData.status === 'cancelled') {
+                    restoreButton();
+                    showAlert(`Scan cancelled for ${repo}:${tag}. The Trivy process was stopped and the cache lock released; no results were saved.`, 'info');
+                } else if (statusData.status === 'timeout') {
+                    restoreButton();
+                    showAlert(`Scan timed out for ${repo}:${tag}. The Trivy process was terminated; you can run the scan again.`, 'warning');
                 } else if (statusData.status === 'failed') {
                     restoreButton();
                     showAlert(`Scan failed: ${statusData.error || 'Unknown error'}`, 'danger');
+                } else if (statusData.error && !statusData.status) {
+                    restoreButton();
+                    showAlert(`Scan failed: ${statusData.error}`, 'danger');
                 } else if (statusData.status === 'queued') {
                     btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Queued...';
                     setTimeout(() => pollScanStatus(scanId), 2000);
                 } else {
-                    // in_progress
-                    btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Scanning...';
+                    // in_progress / cancelling: the worker is running (or
+                    // winding down after a cancel signal).
+                    btn.innerHTML = cancelRequested
+                        ? '<span class="spinner-border spinner-border-sm"></span> Cancelling...'
+                        : '<span class="spinner-border spinner-border-sm"></span> Scanning...';
                     setTimeout(() => pollScanStatus(scanId), 2000);
                 }
             })

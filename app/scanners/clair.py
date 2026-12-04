@@ -4,7 +4,10 @@ from .base import VulnerabilityScanner
 class ClairScanner(VulnerabilityScanner):
     """Clair vulnerability scanner integration"""
     
-    def scan_image(self, registry_url, repository, tag):
+    def scan_image(self, registry_url, repository, tag, cancel_event=None):
+        # Clair is a remote HTTP API: it spawns no local child process and
+        # takes no local cache lock, so there is nothing to terminate or
+        # release on cancel/timeout. The request timeout bounds the call.
         try:
             response = requests.post(
                 f"{self.scanner_url}/api/v1/index_report",

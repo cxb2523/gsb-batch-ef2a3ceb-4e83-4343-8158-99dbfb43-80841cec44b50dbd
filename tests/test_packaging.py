@@ -151,18 +151,14 @@ def test_trivy_receives_the_configured_cache_dir(monkeypatch, isolated_data_dir)
 
     captured = {}
 
-    class _Result:
-        returncode = 0
-        stdout = '{"Results": []}'
-        stderr = ""
-
-    def fake_run(cmd, **kwargs):
+    def fake_run(cmd, timeout, cancel_event=None):
         captured["cmd"] = cmd
-        return _Result()
+        return trivy_module._ManagedRun(0, '{"Results": []}', "", "completed")
 
-    # trivy.py imports subprocess inside the method, so patch the stdlib module
-    # rather than an attribute of the scanner module.
-    monkeypatch.setattr("subprocess.run", fake_run)
+    # The scanner now drives a Popen-backed managed runner (which owns
+    # cancellation/timeout tree kills); patch that seam to capture argv
+    # without spawning a real Trivy.
+    monkeypatch.setattr(trivy_module, "_run_managed_command", fake_run)
     monkeypatch.setenv("TRIVY_CACHE_DIR", "/var/cache/trivy-under-test")
 
     trivy_module.TrivyScanner("builtin", 300).scan_image(
@@ -182,16 +178,11 @@ def test_trivy_cache_dir_is_left_alone_when_not_configured(monkeypatch, isolated
 
     captured = {}
 
-    class _Result:
-        returncode = 0
-        stdout = '{"Results": []}'
-        stderr = ""
-
-    def fake_run(cmd, **kwargs):
+    def fake_run(cmd, timeout, cancel_event=None):
         captured["cmd"] = cmd
-        return _Result()
+        return trivy_module._ManagedRun(0, '{"Results": []}', "", "completed")
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr(trivy_module, "_run_managed_command", fake_run)
     monkeypatch.delenv("TRIVY_CACHE_DIR", raising=False)
 
     trivy_module.TrivyScanner("builtin", 300).scan_image(

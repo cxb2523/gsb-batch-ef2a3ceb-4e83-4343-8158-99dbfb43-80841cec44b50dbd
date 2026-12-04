@@ -15,6 +15,12 @@ from .data_store import (
     get_registries, get_registry_by_name, cache_repositories, get_cached_repositories,
     create_scan_job, get_scan_job, update_scan_job, store_scan_results
 )
+from .scan_control import (
+    scan_cancellations,
+    JOB_CANCELLED, JOB_TIMEOUT, JOB_COMPLETED, JOB_FAILED,
+    JOB_QUEUED, JOB_IN_PROGRESS, JOB_CANCELLING,
+    TERMINAL_JOB_STATUSES,
+)
 from .registry import (
     format_size, fetch_repositories, fetch_repository_tags,
     fetch_tag_details, delete_tag, delete_repository, get_auth
@@ -331,16 +337,51 @@ def _scanner_unavailable_message(scanner_type, scanner_url):
     return f"The {scanner_type} scanner is not available in this environment."
 
 
-def _run_scan_job(job_id, registry, repo, tag):
+def _is_cancelled_result(result):
+    """True for a scanner result that records a user cancellation."""
+    return isinstance(result, dict) and (
+        result.get("cancelled") is True or result.get("status") == JOB_CANCELLED
+    )
+
+
+def _is_timeout_result(result):
+    """True for a scanner result that records a timeout (child killed)."""
+    return isinstance(result, dict) and (
+        result.get("timeout") is True or result.get("status") == JOB_TIMEOUT
+    )
+
+
+def _cancelled_scan_result(message="Scan cancelled by user"):
+    return {
+        "error": message,
+        "status": JOB_CANCELLED,
+        "cancelled": True,
+        "permanent": False,
+    }
+
+
+def _run_scan_job(job_id, registry, repo, tag, cancel_event=None):
     """Background scan worker.
 
     Retries are for transient registry contention only. A scanner that is not
     installed, or any error the scanner marks permanent, fails immediately
     instead of burning the retry budget on something that cannot succeed.
+
+    Cancellation and timeout are terminal lifecycle states: by the time the
+    scanner returns those results its Trivy child tree has been terminated
+    and the local cache lock released. The worker records the distinct
+    ``cancelled``/``timeout`` job statuses, never retries them and never writes
+    them to the vulnerability result cache.
     """
-    update_scan_job(job_id, status="in_progress")
+    update_scan_job(job_id, status=JOB_IN_PROGRESS)
     try:
         from .scanners.factory import get_scanner
+
+        # Cancelled while the job was still queued on the pool (the cancel
+        # request can land before the worker thread starts).
+        if cancel_event is not None and cancel_event.is_set():
+            update_scan_job(job_id, status=JOB_CANCELLED, error="Scan cancelled by user")
+            return
 
         vuln_config = registry.get("vulnerabilityScan") or {}
         scanner_type = vuln_config.get("scanner", "trivy")
@@ -355,7 +396,7 @@ def _run_scan_job(job_id, registry, repo, tag):
         if not scanner.health_check():
             message = _scanner_unavailable_message(scanner_type, scanner_url)
             logger.error(f"[Scan {job_id}] {message}")
-            update_scan_job(job_id, status="failed", error=message)
+            update_scan_job(job_id, status=JOB_FAILED, error=message)
             return
 
         result = None
@@ -363,8 +404,18 @@ def _run_scan_job(job_id, registry, repo, tag):
 
         for attempt in range(1, SCAN_RETRIES + 1):
             attempts = attempt
+            if cancel_event is not None and cancel_event.is_set():
+                result = _cancelled_scan_result()
+                break
+
             logger.info(f"[Scan {job_id}] Scanning {registry_url}/{repo}:{tag} (attempt {attempt}/{SCAN_RETRIES})")
-            result = scanner.scan_image(registry_url, repo, tag)
+            # Pass the signal positionally so scanner fakes accepting *args
+            # keep working; the real scanners name the parameter cancel_event.
+            result = scanner.scan_image(registry_url, repo, tag, cancel_event)
+
+            # Terminal lifecycle outcomes from the scanner's subprocess manager.
+            if _is_cancelled_result(result) or _is_timeout_result(result):
+                break
 
             if not (isinstance(result, dict) and result.get("error")):
                 break
@@ -373,18 +424,47 @@ def _run_scan_job(job_id, registry, repo, tag):
             if result.get("permanent"):
                 break
             if attempt < SCAN_RETRIES:
-                time.sleep(SCAN_RETRY_DELAY * attempt)
+                delay = SCAN_RETRY_DELAY * attempt
+                if cancel_event is not None:
+                    # Cancel-aware backoff: wake immediately on cancel rather
+                    # than sleeping through the whole retry delay.
+                    if cancel_event.wait(delay):
+                        result = _cancelled_scan_result()
+                        break
+                else:
+                    time.sleep(delay)
 
-        if isinstance(result, dict) and result.get("error"):
+        if _is_cancelled_result(result):
+            logger.info(f"[Scan {job_id}] Cancelled after {attempts} attempt(s)")
+            update_scan_job(
+                job_id,
+                status=JOB_CANCELLED,
+                error=result.get("error") if isinstance(result, dict) else "Scan cancelled by user",
+            )
+            # A cancelled scan must never populate the vulnerability result
+            # cache: neither the in-memory map nor the per-image JSON file.
+        elif _is_timeout_result(result):
+            logger.error(f"[Scan {job_id}] Timed out after {attempts} attempt(s)")
+            update_scan_job(
+                job_id,
+                status=JOB_TIMEOUT,
+                error=result.get("error") if isinstance(result, dict) else "Scan timed out",
+            )
+            # A timeout is an execution failure (the child was killed), not a
+            # vulnerability report, so it is not cached either.
+        elif isinstance(result, dict) and result.get("error"):
             logger.error(f"[Scan {job_id}] Failed after {attempts} attempt(s): {result['error']}")
-            update_scan_job(job_id, status="failed", error=result["error"])
+            update_scan_job(job_id, status=JOB_FAILED, error=result["error"])
         else:
             logger.info(f"[Scan {job_id}] Completed")
             store_scan_results(registry["name"], repo, tag, result)
-            update_scan_job(job_id, status="completed", result=result)
+            update_scan_job(job_id, status=JOB_COMPLETED, result=result)
     except Exception as e:
         logger.error(f"[Scan {job_id}] Error: {str(e)}")
-        update_scan_job(job_id, status="failed", error=str(e))
+        update_scan_job(job_id, status=JOB_FAILED, error=str(e))
+    finally:
+        # The cancellation token is only needed for this job's lifetime.
+        scan_cancellations.unregister(job_id)
 
 
 @api_router.get("/scanner-status/{registry_name}")
@@ -424,13 +504,51 @@ def api_scan_image(registry_name: str, repo: str, tag: str, background_tasks: Ba
         return JSONResponse({"error": "Registry not found"}, status_code=404)
 
     job_id = create_scan_job(registry_name, repo, tag)
+    # Register the cancellation token before scheduling so a cancel request
+    # that races ahead of worker startup is still remembered and honoured.
+    cancel_event = scan_cancellations.register(job_id)
     # Queued onto the bounded pool so SCAN_WORKERS actually limits concurrency.
     # Starlette's background thread pool is far larger, which made the documented
     # knob a no-op.
-    background_tasks.add_task(scan_executor.submit, _run_scan_job, job_id, registry, repo, tag)
+    background_tasks.add_task(
+        scan_executor.submit, _run_scan_job, job_id, registry, repo, tag, cancel_event
+    )
 
     logger.info(f"Queued scan job {job_id} for {registry_name}/{repo}:{tag}")
-    return {"scanId": job_id, "status": "queued"}
+    return {"scanId": job_id, "status": JOB_QUEUED}
+
+
+@api_router.post("/scan/{scan_id}/cancel")
+@api_router.post("/scan-cancel/{scan_id}")
+def api_scan_cancel(scan_id: str):
+    """Request cancellation of a queued or running scan.
+
+    The signal is cooperative: the Trivy runner observes it while waiting for
+    the cache lock or while the child process runs, terminates the Trivy
+    process tree and releases the lock, after which the job settles on
+    ``status="cancelled"``. The two paths are aliases: the RESTful one nests
+    under the scan resource, the hyphenated one mirrors ``/scan-status``.
+    """
+    job = get_scan_job(scan_id)
+    if not job:
+        return JSONResponse({"error": "Scan job not found"}, status_code=404)
+
+    current_status = job.get("status")
+    if current_status in TERMINAL_JOB_STATUSES:
+        return {
+            "scanId": scan_id,
+            "status": current_status,
+            "cancelRequested": False,
+            "message": f"Scan already finished with status '{current_status}'",
+        }
+
+    requested = scan_cancellations.request_cancel(scan_id)
+    logger.info(f"Cancel requested for scan job {scan_id} (live token={requested})")
+    return {
+        "scanId": scan_id,
+        "status": JOB_CANCELLING,
+        "cancelRequested": requested,
+    }
 
 
 @api_router.get("/scan-status/{scan_id}")
@@ -440,14 +558,18 @@ def api_scan_status(scan_id: str):
     if not job:
         return JSONResponse({"error": "Scan job not found"}, status_code=404)
 
+    status = job["status"]
     return {
         "scanId": job["id"],
-        "status": job["status"],
+        "status": status,
         "registry": job["registry_name"],
         "repo": job["repo"],
         "tag": job["tag"],
         "result": job["result"],
-        "error": job["error"]
+        "error": job["error"],
+        # The UI uses this to show/hide its Cancel control and to pick the
+        # distinct cancelled vs timeout presentation.
+        "cancelable": status not in TERMINAL_JOB_STATUSES,
     }
 
 
@@ -590,6 +712,15 @@ def api_scan_all(registry_name: str):
                 logger.info(f"Scanning {repo}:{tag}")
                 result = scanner.scan_image(registry_url, repo, tag)
                 logger.debug(f"Scan result for {repo}:{tag}: {result}")
+                # Only real reports belong in the vulnerability cache. An
+                # error/cancel/timeout marker must not be persisted as if it
+                # were a scan result.
+                if isinstance(result, dict) and result.get("error"):
+                    logger.warning(
+                        f"[scan-all] Skipping cache write for {repo}:{tag}: "
+                        f"{result.get('status') or 'error'}: {result.get('error')}"
+                    )
+                    continue
                 store_scan_results(registry_name, repo, tag, result)
                 scanned += 1
 

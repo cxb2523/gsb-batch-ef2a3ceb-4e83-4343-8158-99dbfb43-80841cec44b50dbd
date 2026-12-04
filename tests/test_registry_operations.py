@@ -177,10 +177,14 @@ def test_scanner_status_endpoint_404s_for_an_unknown_registry(monkeypatch):
 def test_a_missing_trivy_binary_is_reported_as_permanent(monkeypatch, isolated_data_dir):
     from app.scanners import trivy as trivy_module
 
-    def fake_run(cmd, **kwargs):
+    # The scanner now spawns Trivy through the Popen-backed managed runner
+    # (which owns cancellation/timeout tree kills). Simulate the executable
+    # being absent at spawn time; the failure must still surface as the
+    # permanent, actionable message and release the cache lock.
+    def fake_popen(*args, **kwargs):
         raise FileNotFoundError(2, "No such file or directory", "trivy")
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr(trivy_module.subprocess, "Popen", fake_popen)
 
     result = trivy_module.TrivyScanner("builtin", 300).scan_image(
         "http://registry:5000", "demo/app", "v1"
@@ -188,6 +192,12 @@ def test_a_missing_trivy_binary_is_reported_as_permanent(monkeypatch, isolated_d
 
     assert result["permanent"] is True
     assert "Trivy CLI is not available" in result["error"]
+
+    # The exception path must release the lock for the next scan.
+    from app.scanners.trivy import _acquire_trivy_lock, _release_trivy_lock
+    fd = _acquire_trivy_lock(timeout=5)
+    assert fd is not None
+    _release_trivy_lock(fd)
 
 
 # ---------------------------------------------------------------------------

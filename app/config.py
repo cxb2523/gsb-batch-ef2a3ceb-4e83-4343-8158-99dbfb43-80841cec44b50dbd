@@ -38,6 +38,12 @@ class Config:
     UVICORN_WORKERS = int(os.getenv("UVICORN_WORKERS", "4"))
     # Per uvicorn worker process; total concurrent scans is SCAN_WORKERS x workers.
     SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "2"))
+
+    # Wall-clock limit for a single Trivy invocation. The managed runner
+    # enforces it by terminating the whole child process tree (and releasing
+    # the cache lock), not merely by returning an error. Kept aligned with the
+    # Trivy CLI's own --timeout default of 5m.
+    SCAN_TIMEOUT = int(os.getenv("SCAN_TIMEOUT", "300"))
     
     # Scan retry policy: transient failures (e.g. concurrent push/pull) are retried
     SCAN_RETRIES = int(os.getenv("SCAN_RETRIES", "3"))
